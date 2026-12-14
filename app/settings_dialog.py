@@ -6,14 +6,14 @@ import threading
 import weakref
 
 import shiboken6
-from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
     QWidget,
 )
 
-from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
+from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, mcp_tools, pan, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
@@ -21,7 +21,7 @@ from .config import (
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
-         ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
+         ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('mcp', 'MCP', 'link'), ('core', '解析内核', 'cube'),
          ('about', '关于', 'info')]
 
 
@@ -195,6 +195,8 @@ class SettingsPanel(ui.Overlay):
         self._refresh_core_version()
         self.show_page(page or next(k for k, w in self.pages.items() if w is self.stack.currentWidget()))
         self.open()
+        if self.stack.currentWidget() is self.pages['mcp']:
+            self._refresh_mcp()
 
     def show_page(self, key):
         for k, n in self.navs.items():
@@ -203,6 +205,8 @@ class SettingsPanel(ui.Overlay):
         if key == 'network':
             self._check_sites()
             self._check_pans()
+        elif key == 'mcp':
+            self._refresh_mcp()
 
     def _section(self, lay, title, first=False):
         if not first:
@@ -216,13 +220,13 @@ class SettingsPanel(ui.Overlay):
             if shiboken6.isValid(d):
                 d._apply()
 
-    def _row(self, lay, title, desc, control=None, last=False, tip=True, status=''):
+    def _row(self, lay, title, desc, control=None, last=False, tip=True, status='', padding=13):
         """一行设置：标题 + 小字 + 右边的控件。返回小字的标签（_Desc），之后可以 set_tip() / set_status()。
         desc 默认是「说明」（解释这个功能，受「显示功能说明」开关控制）；tip=False 表示它是状态（路径、警告……），一直显示。
         status：说明之外另有一段一直显示的内容（如限速的「0 = 不限速」）。"""
         w = _clear()
         h = QHBoxLayout(w)
-        h.setContentsMargins(0, 13, 0, 13)
+        h.setContentsMargins(0, padding, 0, padding)
         h.setSpacing(24)
         left = QVBoxLayout()
         left.setSpacing(3)
@@ -329,6 +333,74 @@ class SettingsPanel(ui.Overlay):
                                      self.hotkey_edit)
         self._row(lay, '剪贴板提示', '复制了新链接、切回本窗口时，在输入框上方提示是否解析',
                   self._toggle('auto_parse_clipboard'))
+
+    def _page_mcp(self, lay):
+        def row(title, desc, control=None, tip=True):
+            return self._row(lay, title, desc, control, tip=tip, padding=7)
+
+        self._section(lay, 'MCP 服务', first=True)
+        self.mcp_status = row('启用 MCP', '', self._toggle('codex_enabled', self._refresh_mcp))
+        row('收到任务时启动应用', '允许 Codex 在提交或预览视频时打开下载器。', self._toggle('codex_autostart'))
+        copy = None if getattr(sys, 'frozen', False) else _btn('复制 Codex 命令', self._copy_mcp)
+        row('本机连接  ·  ' + mcp_tools.SERVER_NAME, '标准输入输出（stdio）与 Windows 命名管道', copy, tip=False)
+        self.mcp_port = row('网络端口', '无需端口。本机连接不监听 TCP 或 UDP。', tip=False)
+        self._section(lay, '工具权限')
+        self.mcp_switches = {}
+        for method, (title, description) in mcp_tools.TOOLS.items():
+            switch = self.mcp_switches[method] = Toggle(method not in self.s.mcp_disabled_tools)
+            switch.setAccessibleName(title)
+            switch.toggled.connect(lambda checked, key=method: self._mcp_tool_changed(key, checked))
+            switch.setToolTip('downloads_' + method)
+            row(title, f'{description}  ·  downloads_{method}', switch)
+        self.mcp_timer = QTimer(self, interval=1500)
+        self.mcp_timer.timeout.connect(self._refresh_mcp)
+        self._toggles['codex_enabled'].setAccessibleName('启用 MCP')
+        self._toggles['codex_autostart'].setAccessibleName('收到任务时启动应用')
+
+    def _refresh_mcp(self, *_):
+        if self.isVisible() and self.pages['mcp'].isVisible():
+            if not self.mcp_timer.isActive():
+                self.mcp_timer.start()
+        else:
+            self.mcp_timer.stop()
+        agent = self.win.agent
+        running = bool(agent and agent.server and agent.server.running)
+        enabled = self.s.codex_enabled
+        if self._toggles['codex_enabled'].isChecked() != enabled:
+            self._toggles['codex_enabled'].set_now(enabled)
+        self._toggles['codex_autostart'].setEnabled(enabled)
+        for method, switch in self.mcp_switches.items():
+            switch.setEnabled(enabled)
+            if switch.isChecked() != (method not in self.s.mcp_disabled_tools):
+                switch.set_now(method not in self.s.mcp_disabled_tools)
+        count = sum(t.isChecked() for t in self.mcp_switches.values())
+        problem = self.win.mcp_error
+        if problem:
+            status = problem
+        elif not enabled:
+            status = '已关闭 · 手动下载可正常使用'
+        elif running:
+            status = f'本机服务已就绪 · 已启用 {count} / {len(self.mcp_switches)} 个工具'
+        else:
+            status = '连接服务未启动，请重新启用 MCP'
+        if self.mcp_status.text() != status:
+            self.mcp_status.set_status(status, error=bool(problem or (enabled and not running)))
+
+    def _mcp_tool_changed(self, method, enabled):
+        disabled = set(self.s.mcp_disabled_tools)
+        if enabled:
+            disabled.discard(method)
+        else:
+            disabled.add(method)
+        self.s.mcp_disabled_tools = sorted(disabled)
+        self.win.setting_changed('mcp_disabled_tools')
+        self._refresh_mcp()
+
+    def _copy_mcp(self):
+        python = os.path.join(os.path.dirname(sys.executable), 'python.exe')
+        script = os.path.join(ROOT, 'codex_bridge.py')
+        QGuiApplication.clipboard().setText(mcp_tools.command(python, script))
+        self.win.notify('已复制注册命令，可粘贴到 PowerShell 中运行', 'ok')
 
     # ------------------------------------------------------------ 字体
     _SCALES = [(80, '80%（更小）'), (90, '90%'), (100, '100%（默认）'), (110, '110%'), (120, '120%'), (130, '130%'),

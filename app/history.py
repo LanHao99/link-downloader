@@ -38,7 +38,7 @@ PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTub
                  'BT 种子': 'torrent', 'PikPak': 'pikpak'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
-         'kind', 'count')
+         'kind', 'count', 'origin')
 _BATCH_COLS = ('id', 'provider', 'share_id', 'title', 'url', 'save_dir', 'task_ids', 'ts', 'state', 'record_id')
 _PARSE_COLS = ('id', 'kind', 'pkey', 'title', 'orig_title', 'platform', 'uploader', 'url', 'info', 'count', 'size', 'ts',
                'section_id')
@@ -64,6 +64,7 @@ class History:
             quality TEXT, filepath TEXT, size INTEGER, ts REAL)''')
         self.conn.execute('CREATE INDEX IF NOT EXISTS idx_vkey ON downloads(vkey)')
         self._migrate()
+        self._has_origin = any(col[1] == 'origin' for col in self.conn.execute('PRAGMA table_info(downloads)'))
         self.conn.commit()
 
     def _migrate(self):
@@ -123,9 +124,11 @@ class History:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
         return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                               task.tag, task.filepath, size, count=count, meta=details.collect(v.info, task.option))
+                               task.tag, task.filepath, size, count=count, meta=details.collect(v.info, task.option),
+                               origin='codex' if getattr(task, 'agent_id', '') else 'manual')
 
-    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0, meta=None):
+    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0, meta=None,
+                   origin='manual'):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。meta：详细信息（details.collect）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
         with self._lock:
@@ -142,6 +145,11 @@ class History:
                 'custom_title, kind, count, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count,
                  details.dumps(meta)))
+            if origin == 'codex':
+                if not self._has_origin:
+                    self.conn.execute("ALTER TABLE downloads ADD COLUMN origin TEXT DEFAULT 'manual'")
+                    self._has_origin = True
+                self.conn.execute("UPDATE downloads SET origin='codex' WHERE id=?", (cur.lastrowid,))
             self.conn.commit()
             return cur.lastrowid
 
@@ -192,8 +200,9 @@ class History:
     def recent(self, search='', limit=500, section=None, kind=None):
         """最近的下载记录。title 是显示用的名字（改过名就是新名字），orig_title 是原标题。
         section：None = 全部，0 = 没有分区的，其它 = 某个分区；kind：None = 两类都要，'video' / 'pan' = 只要一类。"""
+        origin = 'origin' if self._has_origin else "'manual'"
         sql = ('SELECT id, COALESCE(NULLIF(custom_title, \'\'), title), platform, uploader, url, quality, filepath, size, ts, '
-               "section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0) FROM downloads")
+               f"section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0), {origin} FROM downloads")
         where, args = [], []
         if kind:
             where.append("COALESCE(kind, 'video')=?")
@@ -218,8 +227,9 @@ class History:
     def record(self, row_id):
         """按 ID 取一条下载记录，没有返回 None"""
         with self._lock:
+            origin = 'origin' if self._has_origin else "'manual'"
             r = self.conn.execute("SELECT id, COALESCE(NULLIF(custom_title, ''), title), platform, uploader, url, quality, filepath, size, "
-                                  "ts, section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0) FROM downloads WHERE id=?",
+                                  f"ts, section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0), {origin} FROM downloads WHERE id=?",
                                   (int(row_id),)).fetchone()
         return dict(zip(_COLS, r)) if r else None
 

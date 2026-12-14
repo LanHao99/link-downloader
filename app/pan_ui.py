@@ -1658,7 +1658,7 @@ class PanMixin:
                 v.hide()
                 v.setParent(None)
                 v.deleteLater()
-        self.tasks_empty.setVisible(not (self.task_views or self.pan_views))
+        self.tasks_empty.setVisible(not (self.task_views or self.pan_views or self.agent_views))
 
     def _pan_refresh_views(self):
         for views in (self.pan_views, self.pan_lines):

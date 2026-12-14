@@ -9,6 +9,10 @@ if sys.stdout is None or sys.stderr is None:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+if __name__ == '__main__':
+    from app import desktop_profile
+    desktop_profile.activate()
+
 if getattr(sys, 'frozen', False):
     # 打包版：如果在设置里更新过解析内核，优先使用 core_update 文件夹里的新版本
     from app import core_update

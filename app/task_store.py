@@ -66,6 +66,8 @@ def _snapshot(tasks):
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
             'skipped': t._frag.dump(),              # 跳过了哪几片：下完以后要告诉用户缺了多少
         })
+        if getattr(t, 'agent_id', ''):
+            items[-1].update(agent_id=t.agent_id, manual_control=t.manual_control, subtitle_mode=t.subtitle_mode)
     return items
 
 
@@ -159,6 +161,9 @@ def load():
             option = core.QualityOption(**opt)
             video.options = [option]
             t = core.DownloadTask(video, option, it['out_dir'], save_cover=it.get('save_cover', False))
+            t.agent_id = it.get('agent_id', '')
+            t.manual_control = bool(it.get('manual_control', False))
+            t.subtitle_mode = it.get('subtitle_mode')
             t.save_subs = it.get('save_subs', True)
             t.save_danmaku = it.get('save_danmaku', True)
             t.overwrite = it.get('overwrite', False)

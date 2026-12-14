@@ -156,6 +156,9 @@ class Settings:
     cookie_browser: str = 'firefox'
     cookie_file: str = ''
     auto_parse_clipboard: bool = True
+    codex_enabled: bool = False
+    codex_autostart: bool = True
+    mcp_disabled_tools: list = field(default_factory=list)
     save_cover: bool = False      # 下载视频时同时保存封面
     embed_cover: bool = True      # 把封面写进视频/音频文件（资源管理器、播放器里显示封面）
     subfolder: str = 'none'       # 自动分文件夹
@@ -212,6 +215,9 @@ class Settings:
             pass
         names = {f.name for f in fields(cls)}
         s = cls(**{k: v for k, v in data.items() if k in names})
+        if not isinstance(s.mcp_disabled_tools, list) or type(s.codex_enabled) is not bool:
+            s.codex_enabled = False
+            s.mcp_disabled_tools = []
         if data and 'tour_shown' not in data:     # 从旧版升级的老用户：不弹新手引导
             s.tour_shown = True
         if s.filename_template not in FILENAME_TEMPLATES:

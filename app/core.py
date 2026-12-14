@@ -639,9 +639,17 @@ def new_ydl(opts, cookies=()):
     y.extractors.page_fetch = page_fetch
     from_browser = opts.pop(_BROWSER_KEY, None)
     no_login = opts.pop(_NO_LOGIN_KEY, ())
+    public_only = opts.pop('vd_public_only', False)
+    if public_only:
+        opts.pop('cookiefile', None)
     ydl = y.YoutubeDL(opts, auto_init=False)
+    if public_only:
+        from .download_service import public_director
+        ydl._request_director = public_director(ydl)
     _patch_urlopen(ydl)
     y.extractors.register(ydl)
+    if public_only:
+        return ydl
     extra = (browser_mode_cookies(*from_browser) if from_browser else []) + folder_cookies() + list(cookies)
     if extra:
         jar = ydl.cookiejar
@@ -1434,7 +1442,8 @@ class Parser:
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='parse')
         self.slow = ThreadPoolExecutor(max_workers=2, thread_name_prefix='parse-slow')
 
-    def submit(self, url, on_result, on_error, on_expand=None, probe=True, on_status=None, extra=None, wanted=None):
+    def submit(self, url, on_result, on_error, on_expand=None, probe=True, on_status=None, extra=None, wanted=None,
+               on_finished=None, public_only=False):
         """on_status(url, 文字)：解析前要等一会儿的准备工作（如第一次解析 YouTube 时下载组件）显示在卡片上。
         wanted()：轮到它时还要不要（卡片可能已经被移除了）。on_error(链接, explain.Why, 原始报错)。
         extra：网页嗅探到的资源地址，解析 / 下载时要带上浏览器里那个页面的东西：
@@ -1445,6 +1454,9 @@ class Parser:
 
         def fail(url, msg, raw):
             msg = parse_message(msg, raw)
+            if public_only:
+                on_error(url, explain.Why(msg), raw)
+                return
             try:
                 why = explain.explain(url, msg, raw, self.get_settings(), login_saved, self.log)
             except Exception as e:  # noqa: BLE001 - 说明没拼出来：至少把报错告诉用户，不能让卡片一直停在「正在解析」
@@ -1458,20 +1470,34 @@ class Parser:
             if slow and on_status:
                 on_status(url, '')
             try:
-                self._run(url, on_result, fail, on_expand, probe, on_status, extra, wanted)
+                if public_only:
+                    from .download_service import check_public
+                    try:
+                        check_public(url)
+                    except (ValueError, OSError):
+                        on_error(url, explain.Why('来源未解析到可访问的公网地址，请检查网址或代理'), '')
+                        return
+                self._run(url, on_result, fail, on_expand, probe, on_status, extra, wanted, public_only)
             except Exception as e:  # noqa: BLE001 - 没料到的错误也要告诉用户，不能让卡片一直停在「正在解析」
                 fail(url, *friendly_error(e, url))
+            finally:
+                if on_finished:
+                    on_finished()
         (self.slow if slow else self.pool).submit(run)
 
-    def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None, wanted=None):
+    def _run(self, url, on_result, on_error, on_expand, probe=True, on_status=None, extra=None, wanted=None,
+             public_only=False):
         settings = self.get_settings()
         logger = _Logger(self.log)
         extra = extra or {}
-        if not extra and self._bili_list(url, settings, on_expand, on_error, on_status):
+        if not public_only and not extra and self._bili_list(url, settings, on_expand, on_error, on_status):
             return
         ensure_js_runtime(url, settings, (lambda text: on_status(url, text)) if on_status else None, self.log)
-        site_cookies_fresh(url, self.log)       # 用内置浏览器登录过这个网站：Cookie 有一阵没读了就先刷新
+        if not public_only:
+            site_cookies_fresh(url, self.log)
         opts = base_options(settings, logger)
+        if public_only:
+            opts.update(vd_public_only=True, playlistend=2)
         opts['extract_flat'] = 'in_playlist'
         opts['writesubtitles'] = True      # 只取字幕/弹幕列表，不会下载
         if extra.get('headers'):
@@ -1486,7 +1512,7 @@ class Parser:
                 return False
             if on_status:
                 on_status(url, text)
-            if not refreshed and site_logged_in(url):
+            if not public_only and not refreshed and site_logged_in(url):
                 refreshed = True
                 site_cookies_fresh(url, self.log, force=True)
             return True
@@ -1504,7 +1530,7 @@ class Parser:
                     time.sleep(1.5)
                     continue
                 # 报「需要登录」而这个网站登录过：从内置浏览器重新读一次 Cookie 再试；还不行就去问网站登录还有没有效（explain.py）
-                if (needs_login(raw) or msg == X_SENSITIVE) and not refreshed and site_logged_in(url):
+                if not public_only and (needs_login(raw) or msg == X_SENSITIVE) and not refreshed and site_logged_in(url):
                     refreshed = True
                     self.log('info', f'解析 {url} 提示需要登录，从内置浏览器刷新登录信息后重试')
                     if site_cookies_fresh(url, self.log, force=True):
@@ -1609,6 +1635,9 @@ class DownloadTask:
     def __init__(self, video: ParsedVideo, option: QualityOption, out_dir, save_cover=False):
         self.id = DownloadTask._next_id
         DownloadTask._next_id += 1
+        self.agent_id = ''          # 对应历史库中的协同下载子任务
+        self.manual_control = False
+        self.subtitle_mode = None
         self.video = video
         self.option = option
         self.out_dir = out_dir
@@ -1962,6 +1991,8 @@ class DownloadManager:
     def _build_opts(self, task, logger):
         s = self.get_settings()
         opts = base_options(s, logger)
+        if getattr(task, 'agent_id', ''):
+            opts['vd_public_only'] = True
         os.makedirs(task.out_dir, exist_ok=True)
         opts.update({
             'format': task.option.format,
@@ -2282,6 +2313,8 @@ class DownloadManager:
         settings = self.get_settings()
         ensure_js_runtime(url, settings, None, self.log)
         opts = base_options(settings, logger)
+        if getattr(task, 'agent_id', ''):
+            opts['vd_public_only'] = True
         opts['writesubtitles'] = True      # 和解析时一样把字幕 / 弹幕列表也取回来（不会下载）
 
         def again(text):
@@ -2320,7 +2353,9 @@ class DownloadManager:
         info = task.video.info
         if task.option.kind == 'image' or not task.filepath:
             return
-        human, autos = pick_subtitles(info, s.sub_langs) if s.save_subs and task.save_subs and not task.section \
+        mode = getattr(task, 'subtitle_mode', None)
+        save_subs = task.save_subs and (mode is not None or s.save_subs)
+        human, autos = pick_subtitles(info, mode or s.sub_langs) if save_subs and not task.section \
             else ([], [])
         want_dm = s.save_danmaku and task.save_danmaku and has_danmaku(info)
         if not (human or autos or want_dm):
@@ -2329,6 +2364,8 @@ class DownloadManager:
         self.on_update(task)
         base = os.path.splitext(task.filepath)[0]
         opts = base_options(s, logger)
+        if getattr(task, 'agent_id', ''):
+            opts['vd_public_only'] = True
         opts.update({
             'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
             'subtitleslangs': human + autos + (['danmaku'] if want_dm else []),

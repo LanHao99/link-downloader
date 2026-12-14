@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from . import (
     collection, comments, explain, help_guide,
     APP_NAME, APP_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, pan, proc_job, runtime_update,
-    logsafe, task_store, theme, ui,
+    download_service, logsafe, task_store, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
 from .config import DATA, ROOT, Settings, ffmpeg_dir
@@ -292,6 +292,50 @@ class ResultCard(Card):
         self.v.insertWidget(0, w)
 
 
+class AgentCard(Card):
+    """解析、待选择、跳过等没有下载流的请求。"""
+
+    def __init__(self, agent, row):
+        super().__init__(radius=14, fill='surface', border='border')
+        uid, state = row['item_id'], row['state']
+        manual = row['owner'] == 'user'
+        states = dict(resolving='正在解析', paused='已暂停', ready='预览就绪', failed='解析失败',
+                      needs_choice='待选择', interrupted='待恢复', canceled='已取消',
+                      duplicate='已在队列', exists='已存在')
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 14, 18, 14)
+        col = QVBoxLayout()
+        col.addWidget(ElidedLabel(row.get('title') or row['site'], 'cardTitle'))
+        self.origin = label('AI · Codex' + ('  ·  手动控制' if manual else ''), 'metaStrong')
+        col.addWidget(self.origin)
+        info = '  ·  '.join(x for x in (states.get(state, state), row.get('message')) if x)
+        col.addWidget(ElidedLabel(info, 'meta'))
+        layout.addLayout(col, 1)
+        self.actions = {}
+
+        def add(action, title):
+            btn = button(title, lambda: agent.user_control(uid, action))
+            self.actions[action] = btn
+            layout.addWidget(btn)
+
+        if state in ('resolving', 'paused', 'failed', 'interrupted'):
+            if manual:
+                add('release', '交还 AI')
+            else:
+                add('take', '接管')
+            if state == 'resolving':
+                add('pause', '暂停')
+            elif state == 'paused':
+                add('resume', '继续')
+            else:
+                add('retry', '重试')
+            add('cancel', '取消')
+        if state in ('needs_choice', 'ready', 'failed'):
+            add('manual', '手动选择')
+        if state not in ('resolving', 'paused', 'interrupted'):
+            add('remove', '移除')
+
+
 class TaskView(Card):
     """一个下载任务。compact=True：嵌在解析结果卡片里的进度条；否则是「下载」页里的一张卡片。"""
 
@@ -344,7 +388,7 @@ class TaskView(Card):
             h = QHBoxLayout(self)
             h.setContentsMargins(12, 12, 12, 12)
             h.setSpacing(14)
-            url = cover_url(task.video.info)
+            url = '' if task.agent_id else cover_url(task.video.info)
             self.cover = CoverView(112, 63, radius=8)
             self.cover.set_placeholder(task.video.platform)
             self.cover_url = url
@@ -360,8 +404,15 @@ class TaskView(Card):
             line = QHBoxLayout()
             line.setSpacing(8)
             line.addWidget(PlatformTag(task.video.platform))
+            self.origin = label('AI · Codex' if task.agent_id else '手动', 'metaStrong')
+            self.origin.setVisible(bool(task.agent_id or win.settings.codex_enabled))
+            line.addWidget(self.origin)
             self.tag = ElidedLabel(self._tag_text(), 'meta')
             line.addWidget(self.tag, 1)
+            self.take = None
+            if task.agent_id and win.agent and task.agent_id in win.agent.tasks:
+                self.take = button('接管', lambda: win.agent.claim(task.agent_id, not task.manual_control))
+                line.addWidget(self.take)
             col.addLayout(line)
             col.addWidget(self.bar)
             bottom = QHBoxLayout()
@@ -389,7 +440,8 @@ class TaskView(Card):
         extras = ['封面'] if task.save_cover else []
         if task.save_danmaku and s.save_danmaku and core.has_danmaku(task.video.info):
             extras.append('弹幕版' if self._will_burn() else '弹幕')
-        if task.save_subs and s.save_subs and any(core.pick_subtitles(task.video.info, s.sub_langs)):
+        if task.save_subs and (task.subtitle_mode or s.save_subs) and any(
+                core.pick_subtitles(task.video.info, task.subtitle_mode or s.sub_langs)):
             extras.append('字幕')
         pick = f' · {len(task.pick)}/{len(task.video.info.get("vd_gallery") or [])} 张' if task.pick else ''   # 图文只选了几张
         return task.tag.replace('] [', ' · ') + pick + ''.join(f' + {x}' for x in extras)
@@ -410,6 +462,11 @@ class TaskView(Card):
         task = self.task
         s = task.status
         seen = self._seen
+        if not self.compact and self.take and (force or seen.get('control') != (s, task.manual_control)):
+            seen['control'] = (s, task.manual_control)
+            self.origin.setText('AI · Codex' + ('  ·  手动控制' if task.manual_control else ''))
+            self.take.setText('交还 AI' if task.manual_control else '接管')
+            self.take.setVisible(s not in (core.DONE, core.EXISTS))
 
         def changed(key, value):
             if force or seen.get(key, seen) != value:
@@ -601,6 +658,8 @@ class HistoryRow(QWidget):
         in_cloud = win.cloud_uploaded(h['filepath'])
         bits = [(h['quality'] or '').replace('] [', ' · '), core.fmt_size(h['size']) if h['size'] else '',
                 fmt_ago(h['ts'])] + ([] if exists else ['文件已不在原位置' if not in_cloud else '本地已删除'])
+        if h.get('origin') == 'codex' or win.settings.codex_enabled:
+            bits.insert(0, 'AI · Codex' if h.get('origin') == 'codex' else '手动')
         if in_cloud:
             bits.append('已传到云盘')
         col.addWidget(title)
@@ -900,6 +959,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.bridge.parsed.connect(self._on_parsed)
         self.bridge.parse_failed.connect(self._on_parse_failed)
         self.bridge.expanded.connect(self._on_expanded)
+        self.agent = None
+        self.agent_views = {}
+        self.mcp_error = ''
         self.bridge.task_updated.connect(self._on_task_updated)
         self.bridge.log.connect(self._append_log)
         self.bridge.collection_loaded.connect(self._on_collection_loaded)
@@ -912,7 +974,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         runtime_update.log = self.bridge.log.emit
         self.bridge.app_update.connect(self._on_app_update)
 
-        self.setWindowTitle(APP_NAME)          # 只显示在任务栏；窗口顶部没有系统标题栏（见 titlebar.py）
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(980, 640)
         self._pan_init()
         self._tg_init()
@@ -948,7 +1010,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             QTimer.singleShot(8000, self._check_core_update)
         if self.settings.check_app_update:
             QTimer.singleShot(5000, self._check_app_update)
-        if not self.settings.tour_shown:          # 第一次打开：新手引导（只出现一次，可以跳过）
+        if not self.settings.tour_shown and '--from-codex' not in sys.argv:
             from .help_ui import show_tour
             QTimer.singleShot(700, lambda: show_tour(self))
         self._bili_gen = 0                     # 登录 / 退出一次加一：之前发出去的检查，结果回来时作废
@@ -1037,7 +1099,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         top.setContentsMargins(6, 0, 10, 0)
         top.setSpacing(8)
         self.side_spark = Spark(24)
-        self.brand = ElidedLabel(APP_NAME, 'brandName')      # 侧边栏窄、字号大时显示省略号，不被硬切掉
+        self.brand = ElidedLabel(APP_NAME, 'brandName')
         self.collapse_btn = IconButton('sidebar', '收起侧边栏', size=32, icon_size=18)
         self.collapse_btn.clicked.connect(lambda: self._set_collapsed(not self.settings.sidebar_collapsed, save=True))
         top.addWidget(self.side_spark)
@@ -2950,27 +3012,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if combo is None or combo.count() == 0:
             return
         opts = [combo.itemData(i) for i in range(combo.count())]
-        opts = [o for o in opts if o is not None]
-        idx = 0
-        if opts and opts[0].convert == 'gif':         # X 的动图：默认就是存成 GIF，和清晰度预设无关
-            pass
-        elif preset == 'mp3':
-            idx = next((i for i, o in enumerate(opts) if o.convert == 'mp3'), 0)
-        elif preset == 'audio':
-            # 音质最好的：无损 > 合并视频用的那条主音轨（音质最好的普通音轨）> 第一条音频
-            idx = next((i for i, o in enumerate(opts) if o.kind == 'audio' and o.convert == 'flac'), None)
-            if idx is None:
-                idx = next((i for i, o in enumerate(opts) if o.kind == 'audio' and o.tag == '音频'), None)
-            if idx is None:
-                idx = next((i for i, o in enumerate(opts) if o.kind == 'audio'), 0)
-        elif isinstance(preset, int):
-            videos = [(i, o) for i, o in enumerate(opts) if o.kind == 'video']
-            fit = [(i, o) for i, o in videos if o.res and o.res <= preset]
-            if fit:
-                idx = fit[0][0]
-            elif videos:
-                idx = videos[-1][0]
-        combo.setCurrentIndex(idx)
+        choice = download_service.choose_option([o for o in opts if o is not None], preset)
+        if choice is not None:
+            combo.setCurrentIndex(opts.index(choice))
 
     def _apply_preset_all(self):
         """换了「清晰度」预设：所有卡片都按新的预设选（之前手动选的不再保留）。"""
@@ -2988,14 +3032,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if option is None:
             return False
         # 同一个视频：用「网站 + id」认（不同网站的 id 可能一样）；只下载其中一段的任务不算（整段还是可以下）
-        key = video_key(row.video.info)
         pick = row.pick if option.kind == 'gallery' else None      # 图文：只下勾选的几张
-        for t in self.manager.tasks:
-            if video_key(t.video.info) == key and t.option.format == option.format and not t.section and \
-                    t.pick == pick and t.status in (core.QUEUED, core.RUNNING, core.MERGING, core.PAUSED):
-                if not quiet:
-                    self.notify('这场直播已经在录了' if t.live else '这个视频的该清晰度已经在下载列表里了')
-                return False
+        duplicate = download_service.active_duplicate(self.manager, row.video, option, pick)
+        if duplicate:
+            if not quiet:
+                self.notify('这场直播已经在录了' if duplicate.live else '这个视频的该清晰度已经在下载列表里了')
+            return False
         overwrite = False
         # 「全部下载」时用后台查好的记录（几百张卡片逐个查数据库、看文件在不在会卡住界面）；单独点「下载」时现查
         hist = row.hist if quiet else self._history_of(row.video)
@@ -3010,14 +3052,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if again is None:
                 return False
             overwrite = again
-        task = core.DownloadTask(row.video, option, self.settings.download_dir, save_cover=self.settings.save_cover)
-        task.cloud = self.cloud_wanted()
-        task.overwrite = overwrite
-        task.save_subs = self.settings.save_subs
-        task.save_danmaku = self.settings.save_danmaku
-        task.pick = pick
-        self.task_row[task.id] = token
-        self.manager.add(task)
+        task = download_service.enqueue(
+            self.manager, self.settings, row.video, option, self.settings.download_dir,
+            pick=pick, cloud=self.cloud_wanted(), overwrite=overwrite,
+            before_add=lambda t: self.task_row.__setitem__(t.id, token))
+        if task is None:
+            return False
         if not quiet:
             self._flash_download_button(token)
             if live:
@@ -3118,7 +3158,61 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         row.card.tasks.addWidget(line)
         self.task_lines[task.id] = line
 
+    def _agent_remove(self, uid):
+        view = self.agent_views.pop(uid, None)
+        if view:
+            self.task_list.removeWidget(view)
+            view.hide()
+            view.deleteLater()
+        self.tasks_empty.setVisible(not (self.task_views or self.pan_views or self.agent_views))
+
+    def _agent_card(self, row):
+        uid = row['item_id']
+        index = self.task_list.indexOf(self.agent_views[uid]) if uid in self.agent_views else 0
+        self._agent_remove(uid)
+        view = AgentCard(self.agent, row)
+        self.agent_views[uid] = view
+        self.task_list.insertWidget(index, view)
+        self.tasks_empty.hide()
+
+    def _ensure_agent(self):
+        if self.agent:
+            return
+        if not self.history:
+            self.mcp_error = '历史记录不可用，无法启动 MCP'
+            return
+        try:
+            from .agent_downloads import AgentDownloads
+            self.agent = AgentDownloads(self)
+            self.agent.pending.connect(self._agent_card)
+            self.agent.removed.connect(self._agent_remove)
+        except Exception:
+            self.mcp_error = '打不开协同任务记录，请查看日志'
+            log.exception('协同下载记录初始化失败')
+
+    def _sync_codex(self):
+        self.mcp_error = ''
+        if self.settings.codex_enabled:
+            self._ensure_agent()
+        if self.agent:
+            try:
+                self.agent.enable(self.settings.codex_enabled)
+            except ImportError:
+                self.mcp_error = '缺少本机连接组件，请安装 requirements-mcp.txt 中的依赖'
+            except Exception:
+                self.mcp_error = 'MCP 启动失败，请查看运行日志'
+                log.exception('启动 MCP 连接失败')
+        if self.mcp_error:
+            self.settings.codex_enabled = False
+            self._save_settings()
+            self.notify(self.mcp_error, 'error')
+        for view in self.task_views.values():
+            if shiboken6.isValid(view) and not view.task.agent_id:
+                view.origin.setVisible(self.settings.codex_enabled)
+
     def _on_task_updated(self, task):
+        if self.agent and task.agent_id:
+            self.agent.updated(task)
         if task.id not in self.task_views:
             if task not in self.manager.tasks:
                 return
@@ -3161,6 +3255,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _task_primary(self, task):
         s = task.status
+        if self.agent and task.agent_id and s not in (core.DONE, core.EXISTS):
+            self.agent.claim(task.agent_id)
         if s in (core.QUEUED, core.RUNNING):
             self.manager.pause(task)
         elif s in (core.PAUSED, core.FAILED, core.CANCELED):
@@ -3176,6 +3272,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 '想留下的话选「继续录」，再点方块按钮「结束录制」。', ok='删掉', cancel='继续录', danger=True):
             return
         else:
+            if self.agent and task.agent_id:
+                self.agent.claim(task.agent_id)
             self.manager.cancel(task)
 
     def _save_tasks(self, wait=True):
@@ -3187,8 +3285,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _restore_tasks(self):
         tasks = task_store.load()
-        for t in tasks:
-            self.manager.restore(t)
+        if (self.settings.codex_enabled or any(t.agent_id for t in tasks)
+                or os.path.isfile(os.path.join(DATA, 'codex.bin'))):
+            self._ensure_agent()
+        if self.agent:
+            self.agent.restore(tasks)
+        else:
+            for t in tasks:
+                self.manager.restore(t)
+        self._sync_codex()
         if tasks:
             self._save_tasks(wait=False)       # 旧版本留下的 tasks.json 里可能有明文 Cookie：马上按新格式重写
             self.notify(f'已恢复上次未完成的 {len(tasks)} 个任务（已暂停），在「下载」页点「全部继续」')
@@ -3223,6 +3328,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _remove_task(self, task):
         if self.manager.remove(task):
+            if self.agent and task.agent_id:
+                self.agent.forget(task.agent_id)
             self._tasks_save_timer.start()
             for views in (self.task_views, self.task_lines):
                 v = views.pop(task.id, None)
@@ -3230,7 +3337,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     v.setParent(None)
                     v.deleteLater()
             self.task_row.pop(task.id, None)
-            self.tasks_empty.setVisible(not (self.task_views or self.pan_views))
+            self.tasks_empty.setVisible(not (self.task_views or self.pan_views or self.agent_views))
 
     def _open_file(self, task):
         # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
@@ -3242,11 +3349,16 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _pause_all(self):
         n = live = 0
+        if self.agent:
+            for uid, row in list(self.agent.cards.items()):
+                if row['state'] == 'resolving':
+                    self.agent.user_control(uid, 'pause')
+                    n += 1
         for t in list(self.manager.tasks):
             if t.status == core.RUNNING and t.live:         # 直播停了就接不上了：不跟着一起停
                 live += 1
             elif t.status in (core.QUEUED, core.RUNNING):
-                self.manager.pause(t)
+                self._task_primary(t)
                 n += 1
         pc = self._pan_counts()
         if pc['running'] + pc['queued']:
@@ -3257,9 +3369,14 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _resume_all(self):
         n = 0
+        if self.agent:
+            for uid, row in list(self.agent.cards.items()):
+                if row['state'] == 'paused':
+                    self.agent.user_control(uid, 'resume')
+                    n += 1
         for t in list(self.manager.tasks):
             if t.status == core.PAUSED:
-                self.manager.resume(t)
+                self._task_primary(t)
                 n += 1
         pc = self._pan_counts()
         if pc['paused']:
@@ -3268,6 +3385,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.notify(f'已继续 {n} 个任务' if n else '没有暂停的任务')
 
     def _clear_finished(self):
+        if self.agent:
+            for uid, row in list(self.agent.cards.items()):
+                if row['state'] in ('ready', 'duplicate', 'exists', 'canceled'):
+                    self.agent.forget(uid)
         for t in list(self.manager.tasks):
             if t.status in (core.DONE, core.EXISTS, core.CANCELED):
                 self._remove_task(t)
@@ -3935,7 +4056,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m.addAction(ic('folder'), '打开所在文件夹',
                     lambda: reveal_in_explorer(task.filepath or task._expected_name or task.out_dir))
         if task.status in (core.FAILED, core.CANCELED, core.PAUSED):
-            m.addAction(ic('refresh'), '重新录' if task.live else '重试 / 继续', lambda: self.manager.resume(task))
+            m.addAction(ic('refresh'), '重新录' if task.live else '重试 / 继续', lambda: self._task_primary(task))
         m.addAction(ic('copy'), '复制原链接', lambda: QGuiApplication.clipboard().setText(task.video.url))
         if task.error_raw:
             m.addAction(ic('copy'), '复制错误信息', lambda: QGuiApplication.clipboard().setText(task.error_raw))
@@ -3979,6 +4100,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def setting_changed(self, key, old=None):
         """设置面板里改了某一项（立即生效）。"""
         s = self.settings
+        if key == 'codex_enabled':
+            self._sync_codex()
         if key == 'show_hdr' and self.chip_hdr.isChecked() != s.show_hdr:      # 设置里改的：同步输入框下的开关
             self.chip_hdr.blockSignals(True)
             self.chip_hdr.setChecked(s.show_hdr)
@@ -4244,6 +4367,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         done = sum(1 for t in tasks if t.status in (core.DONE, core.EXISTS))
         failed = sum(1 for t in tasks if t.status == core.FAILED)
         paused = sum(1 for t in tasks if t.status == core.PAUSED)
+        if self.agent:
+            states = [row['state'] for row in self.agent.cards.values()]
+            queued += states.count('resolving')
+            paused += states.count('paused')
+            failed += states.count('failed')
         speed = sum(t.speed or 0 for t in running if t.status == core.RUNNING)
         pc = self._pan_counts()
         n_run = len(running) + pc['running']
@@ -4314,6 +4442,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self._save_settings()
         self._save_tasks()
+        if self.agent:
+            self.agent.close()
         self.pan.stop()
         for name in ('app.browser', 'app.webpage'):     # 用过内置浏览器：关掉还开着的（它开着调试端口，不能留下）
             if name in sys.modules:
@@ -4403,6 +4533,8 @@ def run(instance=None):
     proc_job.free_children()                # 打开的播放器等不用我们的 DLL
     win = MainWindow(instance)
     win.show()
+    if '--from-codex' in sys.argv:
+        win._go('tasks')
     if instance is not None:
         activation_timer = QTimer(win)
         activation_timer.timeout.connect(
